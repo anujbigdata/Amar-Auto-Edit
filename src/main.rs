@@ -21,7 +21,7 @@ mod tests;
 use egui::IconData;
 
 fn main() -> eframe::Result<()> {
-    let options = eframe::NativeOptions {
+    let mut options = eframe::NativeOptions {
         // OpenGL/glow starts in a fraction of the time of the wgpu/D3D12
         // backend and keeps a much smaller driver/runtime footprint, which
         // matters more than raw triangle throughput for this 2D editor UI.
@@ -34,11 +34,34 @@ fn main() -> eframe::Result<()> {
         ..Default::default()
     };
 
+    // Portable packages ship a `portable.txt` marker next to the executable.
+    // When it is present, keep persisted UI state in `data\app.ron` beside the
+    // app so the extracted folder is self-contained and can be moved or deleted
+    // as a unit, instead of writing to %APPDATA%. A read-only folder (or a
+    // normal development build without the marker) keeps eframe's default.
+    if let Some(storage_file) = portable_storage_file() {
+        options.persistence_path = Some(storage_file);
+    }
+
     eframe::run_native(
         "Amar Studio",
         options,
         Box::new(|cc| Ok(Box::new(state::App::new(cc)))),
     )
+}
+
+/// State file used when the app is running from a portable package (indicated
+/// by a `portable.txt` file beside the executable). eframe expects the full
+/// path of the RON state file here, not just the folder that holds it.
+fn portable_storage_file() -> Option<std::path::PathBuf> {
+    let exe = std::env::current_exe().ok()?;
+    let root = exe.parent()?;
+    if !root.join("portable.txt").is_file() {
+        return None;
+    }
+    let data = root.join("data");
+    std::fs::create_dir_all(&data).ok()?;
+    Some(data.join("app.ron"))
 }
 
 /// Runtime-generated Cobalt Blue -> Deep Navy NLE app mark with zero external

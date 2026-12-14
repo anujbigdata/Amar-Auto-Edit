@@ -1,3 +1,4 @@
 /target
 # Downloaded upstream binary; re-fetch it rather than committing 43 MB.
 /bin/auto-editor.exe
+/dist
