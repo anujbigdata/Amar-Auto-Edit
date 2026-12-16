@@ -244,7 +244,8 @@ fn status_bar(app: &App, ui: &mut Ui, actions: &mut Vec<Action>, rect: Rect) {
     );
     let inner = rect.shrink2(vec2(10.0, 0.0));
     let busy = app.job.is_some();
-    let lower = app.status.to_lowercase();
+    let clean_status = util::sanitize_display_text(&app.status);
+    let lower = clean_status.to_lowercase();
     let failed = lower.contains("fail") || lower.contains("error") || lower.contains("cancel");
     let color = if busy {
         p.cyan
@@ -259,7 +260,7 @@ fn status_bar(app: &App, ui: &mut Ui, actions: &mut Vec<Action>, rect: Rect) {
     widgets::dot(ui.painter(), pos2(inner.left() + 4.0, y), 2.5, color);
 
     let status = widgets::ellipsize(
-        &app.status,
+        &clean_status,
         p.font_body(9.6),
         ui.painter(),
         (inner.width() - 380.0).max(80.0),
@@ -315,7 +316,7 @@ fn status_bar(app: &App, ui: &mut Ui, actions: &mut Vec<Action>, rect: Rect) {
                 |ui| {
                     ui.spacing_mut().item_spacing.x = 6.0;
                     if widgets::chip(ui, &p, "Reveal", false, true)
-                        .on_hover_text(done_out.display().to_string())
+                        .on_hover_text(util::sanitize_path_text(&done_out))
                         .clicked()
                     {
                         actions.push(Action::RevealOutput);
@@ -358,11 +359,11 @@ fn status_bar(app: &App, ui: &mut Ui, actions: &mut Vec<Action>, rect: Rect) {
         if response.clicked() {
             actions.push(Action::RevealOutput);
         }
-        let tip = output.display().to_string();
+        let tip = util::sanitize_path_text(&output);
         response.on_hover_text(tip);
         let name = output
             .file_name()
-            .map(|name| name.to_string_lossy().into_owned())
+            .map(|name| util::sanitize_display_text(&name.to_string_lossy()))
             .unwrap_or_default();
         ui.painter().text(
             pos2(reveal.left() - 6.0, y),

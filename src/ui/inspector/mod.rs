@@ -277,13 +277,12 @@ fn destination_row(app: &mut App, ui: &mut Ui, actions: &mut Vec<Action>, rect: 
     );
     let name = output
         .as_ref()
-        .and_then(|path| path.file_name())
-        .map(|name| name.to_string_lossy().into_owned())
+        .map(|path| util::file_name_or_default(path))
         .unwrap_or_else(|| "Choose an output file".to_owned());
     let dir = output
         .as_ref()
         .and_then(|path| path.parent())
-        .map(|path| path.display().to_string())
+        .map(util::sanitize_path_text)
         .unwrap_or_else(|| "No destination selected".to_owned());
     let text_width = (rect.width() - 72.0).max(20.0);
     ui.painter().text(
@@ -349,8 +348,8 @@ pub(super) fn render_card(app: &App, ui: &mut Ui, actions: &mut Vec<Action>) {
     let name = active
         .output
         .file_name()
-        .map(|name| name.to_string_lossy().into_owned())
-        .unwrap_or_else(|| active.label.clone());
+        .map(|name| util::sanitize_display_text(&name.to_string_lossy()))
+        .unwrap_or_else(|| util::sanitize_display_text(&active.label));
     let fraction = progress
         .map(|progress| {
             if progress.total > 0.0 {
@@ -402,7 +401,7 @@ pub(super) fn render_card(app: &App, ui: &mut Ui, actions: &mut Vec<Action>) {
             active
                 .progress
                 .as_ref()
-                .map(|p| p.title.clone())
+                .map(|p| util::sanitize_display_text(&p.title))
                 .unwrap_or_default()
         )
     } else {

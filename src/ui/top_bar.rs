@@ -62,7 +62,7 @@ pub fn show(app: &mut App, ui: &mut Ui, actions: &mut Vec<Action>, rect: Rect) {
                 ui.allocate_exact_size(vec2(project_w, 32.0), Sense::hover());
             if let Some(media) = app.active_item() {
                 paint_project(ui, &p, project_rect, media);
-                project_response.on_hover_text(media.path.display().to_string());
+                project_response.on_hover_text(util::sanitize_path_text(&media.path));
             } else {
                 paint_project_empty(ui, &p, project_rect);
             }

@@ -76,7 +76,6 @@ pub struct PersistedState {
     pub edit: EditSettings,
     pub export: ExportSettings,
     pub last_dir: Option<PathBuf>,
-    pub backend: Option<PathBuf>,
     pub timeline_height: f32,
     #[serde(default = "default_media_bin_width")]
     pub media_bin_width: f32,
@@ -129,7 +128,6 @@ impl Default for PersistedState {
             edit: EditSettings::default(),
             export: ExportSettings::default(),
             last_dir: None,
-            backend: None,
             timeline_height: 280.0,
             media_bin_width: default_media_bin_width(),
             inspector_width: default_inspector_width(),
@@ -148,10 +146,34 @@ impl Default for PersistedState {
     }
 }
 
+/// Keep a persisted folder only when it is an existing local absolute
+/// directory. Relative, device/UNC, missing, or reparse-swapped entries are
+/// discarded rather than trusted on the next launch.
+fn sanitize_optional_dir(slot: &mut Option<PathBuf>) {
+    let Some(path) = slot.take() else {
+        return;
+    };
+    if path.as_os_str().is_empty()
+        || !path.is_absolute()
+        || crate::util::is_network_or_device_path(&path)
+    {
+        return;
+    }
+    if let Ok(canonical) = crate::util::canonicalize_existing_dir(&path) {
+        // Re-check after following any junction/symlink: a local-looking path
+        // can resolve to a UNC/device target.
+        if !crate::util::is_network_or_device_path(&canonical) {
+            *slot = Some(canonical);
+        }
+    }
+}
+
 impl PersistedState {
     pub fn sanitize(&mut self) {
         self.edit.sanitize();
         self.export.sanitize();
+        sanitize_optional_dir(&mut self.last_dir);
+        sanitize_optional_dir(&mut self.batch_output_dir);
         if !self.timeline_height.is_finite() || self.timeline_height < 180.0 {
             self.timeline_height = 280.0;
         } else {
@@ -177,7 +199,9 @@ impl PersistedState {
             p.name = crate::model::settings::sanitize_cli_fragment(&p.name, 36);
             p.edit.sanitize();
             p.export.sanitize();
+            p.export.output = None;
         }
-        self.custom_presets.retain(|p| !p.name.is_empty());
+        self.custom_presets
+            .retain(|p| !p.name.trim().is_empty());
     }
 }

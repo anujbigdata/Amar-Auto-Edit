@@ -1,7 +1,8 @@
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::AtomicBool;
-use std::sync::mpsc::Sender;
+use std::sync::mpsc::SyncSender;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -12,6 +13,17 @@ use crate::engine::probe::parse_rate;
 use crate::engine::{readable_error, run_bounded};
 use crate::model::{AnalysisStats, Segment, SegmentKind};
 use crate::util::{self, TempDirGuard};
+
+/// Bounds for engine-produced timeline JSON and level output. A normal timeline
+/// is tens to hundreds of KiB; these ceilings keep parsing and memory linear
+/// and predictable even if a malformed file is returned.
+const MAX_TIMELINE_BYTES: usize = 8 * 1024 * 1024;
+const MAX_V3_TRACKS: usize = 64;
+const MAX_V3_CLIPS: usize = 50_000;
+const MAX_V3_EFFECTS_PER_CLIP: usize = 32;
+const MAX_SEGMENTS: usize = 20_000;
+const MAX_LEVELS: usize = 4096;
+const MAX_LEVEL_TOKEN_LEN: usize = 24;
 
 #[derive(Debug)]
 pub struct AnalysisResult {
@@ -37,8 +49,18 @@ pub struct AnalysisRequest {
     pub cancel: Arc<AtomicBool>,
 }
 
-pub fn analyze_async(req: AnalysisRequest, tx: Sender<AnalysisMsg>) {
+pub fn analyze_async(
+    req: AnalysisRequest,
+    tx: SyncSender<AnalysisMsg>,
+) -> std::thread::JoinHandle<()> {
     std::thread::spawn(move || {
+        if req.cancel.load(std::sync::atomic::Ordering::Relaxed) {
+            let _ = tx.send(AnalysisMsg::Failed {
+                id: req.id,
+                error: "Cancelled".to_owned(),
+            });
+            return;
+        }
         match analyze(
             &req.exe,
             &req.path,
@@ -54,7 +76,7 @@ pub fn analyze_async(req: AnalysisRequest, tx: Sender<AnalysisMsg>) {
                 let _ = tx.send(AnalysisMsg::Failed { id: req.id, error });
             }
         }
-    });
+    })
 }
 
 fn analyze(
@@ -65,7 +87,7 @@ fn analyze(
     key: String,
     cancel: &Arc<AtomicBool>,
 ) -> Result<AnalysisResult, String> {
-    let abs_path = util::resolve_abs_path(path);
+    let abs_path = util::resolve_abs_path(path)?;
     let temp_dir = TempDirGuard::create("analysis")?;
     let base = temp_dir.path().join("timeline");
 
@@ -85,10 +107,13 @@ fn analyze(
     }
 
     let timeline_path = base.with_extension("v3");
-    let text = std::fs::read_to_string(&timeline_path)
+    let text = read_text_bounded(&timeline_path, MAX_TIMELINE_BYTES)
         .map_err(|e| format!("Could not read the cut analysis: {e}"))?;
     let parsed = parse_v3(&text, duration)?;
 
+    if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+        return Err("Cancelled".to_owned());
+    }
     let levels = run_levels(exe, &abs_path, cancel).unwrap_or_default();
 
     let kept_output: f64 = parsed
@@ -125,6 +150,7 @@ fn analyze(
     })
 }
 
+#[derive(Debug)]
 pub struct ParsedTimeline {
     pub segments: Vec<Segment>,
     pub fps: f64,
@@ -154,8 +180,22 @@ struct V3Clip {
 /// scaling `offset` and `dur` by any `speed:<rate>` effect and preserving
 /// `volume:0` muted regions.
 pub fn parse_v3(text: &str, duration: f64) -> Result<ParsedTimeline, String> {
+    if text.len() > MAX_TIMELINE_BYTES {
+        return Err("The timeline document is unexpectedly large.".to_owned());
+    }
     let timeline: V3Timeline =
         serde_json::from_str(text).map_err(|e| format!("Invalid timeline JSON: {e}"))?;
+    if timeline.v.len().saturating_add(timeline.a.len()) > MAX_V3_TRACKS {
+        return Err("Timeline contains too many tracks.".to_owned());
+    }
+    let total_clips = timeline
+        .v
+        .iter()
+        .chain(timeline.a.iter())
+        .fold(0usize, |acc, track| acc.saturating_add(track.len()));
+    if total_clips > MAX_V3_CLIPS {
+        return Err("Timeline contains too many clips.".to_owned());
+    }
     let fps = {
         let parsed = parse_rate(&Value::String(timeline.timebase.clone()));
         if parsed.is_finite() && parsed > 1.0 {
@@ -180,6 +220,9 @@ pub fn parse_v3(text: &str, duration: f64) -> Result<ParsedTimeline, String> {
     let mut segments = Vec::new();
     if let Some(clips) = clips {
         for clip in clips {
+            if segments.len() >= MAX_SEGMENTS {
+                return Err("Timeline produced too many segments.".to_owned());
+            }
             if !clip.offset.is_finite() || !clip.dur.is_finite() || clip.dur <= 0.0 {
                 continue;
             }
@@ -224,7 +267,10 @@ fn parse_clip_effects(effects: &[String]) -> (SegmentKind, f64) {
     let mut speed_scale = 1.0f64;
     let mut muted = false;
 
-    for eff in effects {
+    for eff in effects.iter().take(MAX_V3_EFFECTS_PER_CLIP) {
+        if eff.len() > 64 {
+            continue;
+        }
         let lower = eff.trim().to_ascii_lowercase();
         if let Some(rest) = lower.strip_prefix("speed:") {
             if let Ok(rate) = rest.trim().parse::<f64>() {
@@ -259,14 +305,18 @@ fn run_levels(exe: &Path, path: &Path, cancel: &Arc<AtomicBool>) -> Result<Vec<f
     }
 
     let text = String::from_utf8_lossy(&output.stdout);
+    Ok(parse_levels_text(&text))
+}
+
+pub(crate) fn parse_levels_text(text: &str) -> Vec<f32> {
     let mut levels = Vec::new();
-    for line in text.lines() {
+    'lines: for line in text.lines() {
         let line = line.trim();
         if line.is_empty() || line.starts_with('@') {
             continue;
         }
         for token in line.split(|c: char| c.is_whitespace() || c == ',') {
-            if token.is_empty() {
+            if token.is_empty() || token.len() > MAX_LEVEL_TOKEN_LEN {
                 continue;
             }
             if let Ok(value) = token.parse::<f32>() {
@@ -279,8 +329,32 @@ fn run_levels(exe: &Path, path: &Path, cancel: &Arc<AtomicBool>) -> Result<Vec<f
                     value.abs().clamp(0.0, 1.0)
                 };
                 levels.push(normalized);
+                if levels.len() >= MAX_LEVELS {
+                    break 'lines;
+                }
             }
         }
     }
-    Ok(levels)
+    levels
+}
+
+/// Read a UTF-8 file with a hard byte ceiling, checking metadata first and
+/// also capping the stream read in case the file grows concurrently.
+pub(crate) fn read_text_bounded(path: &Path, max_bytes: usize) -> Result<String, String> {
+    let meta = std::fs::symlink_metadata(path).map_err(|e| format!("{e}"))?;
+    if !meta.is_file() || meta.file_type().is_symlink() || util::is_reparse_metadata(&meta) {
+        return Err("The timeline is not a regular file.".to_owned());
+    }
+    if meta.len() > max_bytes as u64 {
+        return Err("The timeline document is unexpectedly large.".to_owned());
+    }
+    let file = std::fs::File::open(path).map_err(|e| format!("{e}"))?;
+    let mut bytes = Vec::with_capacity((meta.len() as usize).min(max_bytes).saturating_add(1));
+    file.take(max_bytes as u64 + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| format!("{e}"))?;
+    if bytes.len() > max_bytes {
+        return Err("The timeline document is unexpectedly large.".to_owned());
+    }
+    String::from_utf8(bytes).map_err(|_| "The timeline is not valid UTF-8.".to_owned())
 }

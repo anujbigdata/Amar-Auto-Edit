@@ -4,7 +4,7 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{channel, Receiver, Sender};
+use std::sync::mpsc::{sync_channel, Receiver, SyncSender};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -12,7 +12,7 @@ use eframe::CreationContext;
 
 use crate::engine::audio::AudioEngine;
 use crate::engine::video::{FilmstripMsg, VideoEngine, VideoMsg};
-use crate::engine::{self, AnalysisMsg, Job, JobEvent, JobSpec, ProbeMsg};
+use crate::engine::{self, AnalysisMsg, CancelOutcome, Job, JobEvent, JobSpec, ProbeMsg};
 use crate::model::{
     ActiveJob, CustomExportPreset, EditSettings, ExportSettings, MarkerColor, MediaItem,
     OutputFormat, PersistedState, Progress, QueueItem, QueueStatus, SegmentKind, SpeedRange,
@@ -23,6 +23,10 @@ use crate::ui::widgets::{Toast, ToastKind};
 use crate::util;
 
 pub const MAX_LOG_LINES: usize = 1600;
+/// Persisted UI state is tiny unless corrupted; refuse to parse huge blobs.
+const MAX_PERSISTED_STATE_BYTES: usize = 2 * 1024 * 1024;
+/// Bounded queue between background probe/analysis workers and the UI.
+const MAX_QUEUED_WORKER_MESSAGES: usize = 128;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum InspectorTab {
@@ -115,6 +119,13 @@ pub struct FilmThumb {
 /// so a byte budget is far more predictable than a frame count.
 const MAX_CACHED_FRAMES: usize = 24;
 const MAX_FRAME_CACHE_BYTES: usize = 24 * 1024 * 1024;
+/// Filmstrip textures are GPU resources; cap per-media and total thumbnails
+/// so importing many clips cannot accumulate unbounded textures.
+const MAX_FILMSTRIP_THUMBS_PER_MEDIA: usize = 24;
+const MAX_FILMSTRIP_TEXTURES_TOTAL: usize = 256;
+const MAX_PREVIEW_DIMENSION: usize = 4096;
+const MAX_THUMB_DIMENSION: usize = 640;
+const MAX_PREVIEW_ERROR_CHARS: usize = 512;
 
 pub struct App {
     pub theme_mode: ThemeMode,
@@ -162,11 +173,14 @@ pub struct App {
     pub batch_output_dir: Option<PathBuf>,
     pub custom_presets: Vec<CustomExportPreset>,
     pub custom_preset_name: String,
-    probe_tx: Sender<ProbeMsg>,
+    probe_tx: SyncSender<ProbeMsg>,
     probe_rx: Receiver<ProbeMsg>,
-    analysis_tx: Sender<AnalysisMsg>,
+    probe_cancels: HashMap<u64, Arc<AtomicBool>>,
+    probe_threads: HashMap<u64, std::thread::JoinHandle<()>>,
+    analysis_tx: SyncSender<AnalysisMsg>,
     analysis_rx: Receiver<AnalysisMsg>,
     analysis_cancels: HashMap<u64, Arc<AtomicBool>>,
+    analysis_threads: HashMap<u64, std::thread::JoinHandle<()>>,
     pub last_dir: Option<PathBuf>,
     pub toast: Option<Toast>,
     pub drop_active: bool,
@@ -194,9 +208,19 @@ impl Drop for App {
         for flag in self.analysis_cancels.values() {
             flag.store(true, Ordering::Relaxed);
         }
+        for flag in self.probe_cancels.values() {
+            flag.store(true, Ordering::Relaxed);
+        }
         if let Some(mut active) = self.job.take() {
             active.job.cancel();
         }
+        let handles: Vec<_> = self
+            .analysis_threads
+            .drain()
+            .map(|(_, handle)| handle)
+            .chain(self.probe_threads.drain().map(|(_, handle)| handle))
+            .collect();
+        util::join_threads_bounded(handles, Duration::from_millis(2000));
     }
 }
 
@@ -207,12 +231,13 @@ impl App {
         let mut persisted = cc
             .storage
             .and_then(|storage| storage.get_string("amar-state"))
+            .filter(|text| text.len() <= MAX_PERSISTED_STATE_BYTES)
             .and_then(|text| serde_json::from_str::<PersistedState>(&text).ok())
             .unwrap_or_default();
         persisted.sanitize();
 
-        let (probe_tx, probe_rx) = channel();
-        let (analysis_tx, analysis_rx) = channel();
+        let (probe_tx, probe_rx) = sync_channel(MAX_QUEUED_WORKER_MESSAGES);
+        let (analysis_tx, analysis_rx) = sync_channel(MAX_QUEUED_WORKER_MESSAGES);
         let palette = Palette::get(persisted.theme);
         theme::apply(&cc.egui_ctx, persisted.theme);
 
@@ -265,9 +290,12 @@ impl App {
             custom_preset_name: String::new(),
             probe_tx,
             probe_rx,
+            probe_cancels: HashMap::new(),
+            probe_threads: HashMap::new(),
             analysis_tx,
             analysis_rx,
             analysis_cancels: HashMap::new(),
+            analysis_threads: HashMap::new(),
             last_dir: persisted.last_dir,
             toast: None,
             drop_active: false,
@@ -290,7 +318,7 @@ impl App {
             scrub_skim: None,
         };
 
-        app.locate_engine_on_startup(persisted.backend);
+        app.locate_engine_on_startup();
 
         // Support drag-to-exe / "Open with" / `amar-auto-edit clip.mp4`.
         if let Some(path) = std::env::args_os()
@@ -378,11 +406,18 @@ impl App {
     }
 
     pub fn notify(&mut self, text: impl Into<String>, kind: ToastKind) {
-        self.toast = Some(Toast::new(text, kind));
+        // Central sanitization: toasts often include filenames, engine errors or
+        // paths, which may carry control/bidi characters from untrusted media.
+        let clean = util::truncate_middle(
+            &util::sanitize_display_text(&text.into()),
+            240,
+        );
+        self.toast = Some(Toast::new(clean, kind));
     }
 
     pub fn push_log(&mut self, line: impl Into<String>) {
         let clean = util::sanitize_terminal_text(&line.into());
+        let clean = util::truncate_middle(&clean, 2048);
         if (clean.starts_with("Error!") || clean.to_lowercase().contains("failed"))
             && self.bottom_tab != BottomTab::Console
         {
@@ -414,7 +449,6 @@ impl App {
             edit: self.edit.clone(),
             export: self.export.clone(),
             last_dir: self.last_dir.clone(),
-            backend: self.exe.clone().filter(|path| path.is_absolute()),
             timeline_height: self.timeline_height,
             media_bin_width: self.media_bin_width,
             inspector_width: self.inspector_width,
@@ -432,8 +466,8 @@ impl App {
         }
     }
 
-    fn locate_engine_on_startup(&mut self, saved: Option<PathBuf>) {
-        match engine::locate_engine(saved) {
+    fn locate_engine_on_startup(&mut self) {
+        match engine::locate_engine() {
             Ok(located) => {
                 self.exe = Some(located.exe);
                 self.exe_version = Some(located.version);
@@ -468,7 +502,13 @@ impl App {
     }
 
     fn add_media(&mut self, raw_path: PathBuf) {
-        let path = util::resolve_abs_path(&raw_path);
+        let path = match util::resolve_abs_path(&raw_path) {
+            Ok(path) => path,
+            Err(error) => {
+                self.notify(format!("Could not import file: {error}"), ToastKind::Error);
+                return;
+            }
+        };
         if !path.is_file() {
             self.notify("That file no longer exists.", ToastKind::Error);
             return;
@@ -484,7 +524,18 @@ impl App {
         self.next_id += 1;
         let mut item = MediaItem::new(id, path.clone());
         if let Some(exe) = &self.exe {
-            engine::probe_async(exe.clone(), id, path.clone(), self.probe_tx.clone());
+            let cancel = Arc::new(AtomicBool::new(false));
+            let handle = engine::probe_async(
+                exe.clone(),
+                id,
+                path.clone(),
+                Arc::clone(&cancel),
+                self.probe_tx.clone(),
+            );
+            self.probe_cancels.insert(id, cancel);
+            if let Some(old) = self.probe_threads.insert(id, handle) {
+                util::join_thread_bounded(Some(old), Duration::from_millis(250));
+            }
         } else {
             item.probe_error = Some("Engine not located".to_owned());
         }
@@ -508,6 +559,15 @@ impl App {
         };
         if let Some(cancel) = self.analysis_cancels.remove(&id) {
             cancel.store(true, Ordering::Relaxed);
+        }
+        if let Some(handle) = self.analysis_threads.remove(&id) {
+            util::join_thread_bounded(Some(handle), Duration::from_millis(250));
+        }
+        if let Some(cancel) = self.probe_cancels.remove(&id) {
+            cancel.store(true, Ordering::Relaxed);
+        }
+        if let Some(handle) = self.probe_threads.remove(&id) {
+            util::join_thread_bounded(Some(handle), Duration::from_millis(250));
         }
         self.media.remove(index);
         self.filmstrips.remove(&id);
@@ -546,16 +606,21 @@ impl App {
             Vec::new()
         };
         let final_candidate = if reserved.is_empty() {
-            candidate
+            candidate.clone()
         } else {
-            util::unique_output_path(&candidate, &reserved)
+            match util::resolve_abs_path(&candidate)
+                .and_then(|abs| util::unique_output_path(&abs, &reserved))
+            {
+                Ok(path) => path,
+                Err(_) => candidate,
+            }
         };
         self.export.output = Some(final_candidate);
     }
 
     fn ensure_output(&mut self) -> Result<PathBuf, String> {
         if let Some(path) = self.export.output.clone() {
-            let path = util::resolve_abs_path(&self.export.with_extension(&path));
+            let path = util::resolve_abs_path(&self.export.with_extension(&path))?;
             self.export.output = Some(path.clone());
             return Ok(path);
         }
@@ -566,7 +631,7 @@ impl App {
             media,
             &self.export,
             self.batch_output_dir.as_deref(),
-        ));
+        ))?;
         self.export.output = Some(path.clone());
         Ok(path)
     }
@@ -618,10 +683,19 @@ impl App {
             }
         }
         if let Some(path) = dialog.save_file() {
-            let path = util::resolve_abs_path(&self.export.with_extension(&path));
-            self.last_dir = path.parent().map(Path::to_path_buf);
-            self.export.output = Some(path);
-            self.output_custom = true;
+            match util::resolve_abs_path(&self.export.with_extension(&path)) {
+                Ok(path) => {
+                    self.last_dir = path.parent().map(Path::to_path_buf);
+                    self.export.output = Some(path);
+                    self.output_custom = true;
+                }
+                Err(error) => {
+                    self.notify(
+                        format!("Could not use that output path: {error}"),
+                        ToastKind::Error,
+                    );
+                }
+            }
         }
     }
 
@@ -666,7 +740,7 @@ impl App {
             "> analyzing cuts · {}",
             util::file_name_or_default(&path)
         ));
-        engine::analyze_async(
+        let handle = engine::analyze_async(
             engine::AnalysisRequest {
                 exe,
                 id,
@@ -678,6 +752,9 @@ impl App {
             },
             self.analysis_tx.clone(),
         );
+        if let Some(old) = self.analysis_threads.insert(id, handle) {
+            util::join_thread_bounded(Some(old), Duration::from_millis(250));
+        }
     }
 
     fn open_last_output(&mut self) {
@@ -763,6 +840,20 @@ impl App {
         }
     }
 
+    fn finish_probe_worker(&mut self, id: u64) {
+        self.probe_cancels.remove(&id);
+        if let Some(handle) = self.probe_threads.remove(&id) {
+            util::join_thread_bounded(Some(handle), Duration::from_millis(500));
+        }
+    }
+
+    fn finish_analysis_worker(&mut self, id: u64) {
+        self.analysis_cancels.remove(&id);
+        if let Some(handle) = self.analysis_threads.remove(&id) {
+            util::join_thread_bounded(Some(handle), Duration::from_millis(500));
+        }
+    }
+
     fn poll_probe(&mut self) {
         let mut messages = Vec::new();
         while let Ok(message) = self.probe_rx.try_recv() {
@@ -771,6 +862,7 @@ impl App {
         for message in messages {
             match message {
                 ProbeMsg::Done { id, meta } => {
+                    self.finish_probe_worker(id);
                     if let Some(media) = self.media.iter_mut().find(|m| m.id == id) {
                         media.meta = Some(meta);
                         media.probe_error = None;
@@ -787,6 +879,10 @@ impl App {
                     }
                 }
                 ProbeMsg::Failed { id, error } => {
+                    self.finish_probe_worker(id);
+                    if error == "Cancelled" {
+                        continue;
+                    }
                     let clean_err = util::sanitize_display_text(&error);
                     if let Some(media) = self.media.iter_mut().find(|m| m.id == id) {
                         media.probe_error = Some(clean_err.clone());
@@ -810,7 +906,7 @@ impl App {
         for message in messages {
             match message {
                 AnalysisMsg::Done { id, result } => {
-                    self.analysis_cancels.remove(&id);
+                    self.finish_analysis_worker(id);
                     let Some(media) = self.media.iter_mut().find(|m| m.id == id) else {
                         continue;
                     };
@@ -830,7 +926,7 @@ impl App {
                     ));
                 }
                 AnalysisMsg::Failed { id, error } => {
-                    self.analysis_cancels.remove(&id);
+                    self.finish_analysis_worker(id);
                     let Some(media) = self.media.iter_mut().find(|m| m.id == id) else {
                         continue;
                     };
@@ -857,8 +953,11 @@ impl App {
     fn poll_job(&mut self, ctx: &egui::Context) {
         let mut events = Vec::new();
         if let Some(active) = &self.job {
-            while let Ok(event) = active.job.rx.try_recv() {
-                events.push(event);
+            for _ in 0..128 {
+                match active.job.rx.try_recv() {
+                    Ok(event) => events.push(event),
+                    Err(_) => break,
+                }
             }
         }
         for event in events {
@@ -869,8 +968,11 @@ impl App {
         if let Some(event) = done {
             let mut tail = Vec::new();
             if let Some(active) = &self.job {
-                while let Ok(event) = active.job.rx.try_recv() {
-                    tail.push(event);
+                for _ in 0..256 {
+                    match active.job.rx.try_recv() {
+                        Ok(event) => tail.push(event),
+                        Err(_) => break,
+                    }
                 }
             }
             for event in tail {
@@ -916,11 +1018,20 @@ impl App {
                 code,
                 output,
                 seconds,
+                error,
             } => {
                 let queue_id = self.job.as_ref().and_then(|j| j.queue_id);
                 if let Some(active) = &mut self.job {
                     active.progress = None;
                 }
+                let failure_message = if ok {
+                    None
+                } else {
+                    Some(
+                        error
+                            .unwrap_or_else(|| format!("Export failed (exit code {:?})", code)),
+                    )
+                };
                 if let Some(queue_id) = queue_id {
                     if let Some(item) = self.queue.iter_mut().find(|i| i.id == queue_id) {
                         item.status = if ok {
@@ -928,8 +1039,8 @@ impl App {
                         } else {
                             QueueStatus::Failed
                         };
-                        if !ok {
-                            item.error = Some(format!("Exit code {:?}", code));
+                        if let Some(message) = &failure_message {
+                            item.error = Some(message.clone());
                         }
                     }
                 }
@@ -943,10 +1054,15 @@ impl App {
                     );
                     self.push_log(format!("Finished. saved to {}", output.display()));
                 } else {
-                    let message = format!("Export failed (exit code {:?})", code);
-                    self.status = message.clone();
-                    self.notify("Export failed. Open Console for details.", ToastKind::Error);
-                    self.push_log(format!("Error! {message}"));
+                    let message = failure_message
+                        .unwrap_or_else(|| "Export failed.".to_owned());
+                    let clean = util::sanitize_display_text(&message);
+                    self.status = clean.clone();
+                    self.notify(
+                        format!("{clean} Open Console for details."),
+                        ToastKind::Error,
+                    );
+                    self.push_log(format!("Error! {clean}"));
                     self.bottom_tab = BottomTab::Console;
                 }
                 self.playing = false;
@@ -975,7 +1091,7 @@ impl App {
         if dedupe_output {
             let mut reserved = self.reserved_outputs();
             reserved.push(input.clone());
-            output = util::unique_output_path(&output, &reserved);
+            output = util::unique_output_path(&output, &reserved)?;
         }
         if util::same_path(&output, &input) {
             return Err("The output cannot replace the source file.".to_owned());
@@ -1117,12 +1233,18 @@ impl App {
                     continue;
                 }
             };
-            let output = resolve_batch_output(
+            let output = match resolve_batch_output(
                 &self.media[idx],
                 &self.export,
                 batch_dir.as_deref(),
                 &reserved,
-            );
+            ) {
+                Ok(output) => output,
+                Err(_) => {
+                    skipped += 1;
+                    continue;
+                }
+            };
             if util::same_path(&output, &snap.path) {
                 skipped += 1;
                 continue;
@@ -1325,7 +1447,7 @@ impl App {
         let Some(mut active) = self.job.take() else {
             return;
         };
-        let removed = active.job.cancel();
+        let outcome = active.job.cancel();
         if let Some(queue_id) = active.queue_id {
             if let Some(item) = self.queue.iter_mut().find(|i| i.id == queue_id) {
                 item.status = QueueStatus::Failed;
@@ -1334,13 +1456,23 @@ impl App {
         }
         self.queue_running = false;
         self.queue_current = None;
-        self.status = if removed {
-            "Cancelled · partial file removed".to_owned()
-        } else {
-            "Cancelled".to_owned()
+        let (status, log_line) = match outcome {
+            CancelOutcome::Removed => (
+                "Cancelled · partial file removed".to_owned(),
+                "· cancelled; partial output removed".to_owned(),
+            ),
+            CancelOutcome::Clean => ("Cancelled".to_owned(), "· cancelled".to_owned()),
+            CancelOutcome::CleanupFailed(error) => {
+                let clean = util::sanitize_display_text(&error);
+                (
+                    format!("Cancelled · partial file cleanup failed: {clean}"),
+                    format!("Error! cancelled; partial output cleanup failed: {clean}"),
+                )
+            }
         };
-        self.notify(self.status.clone(), ToastKind::Warning);
-        self.push_log("· cancelled; partial output removed");
+        self.status = status.clone();
+        self.notify(status, ToastKind::Warning);
+        self.push_log(log_line);
         self.playing = false;
         self.shuttle_rate = 1.0;
         self.audio_engine
@@ -1603,7 +1735,13 @@ impl App {
         };
         match engine::validate_exe(&path) {
             Ok(version) => {
-                let abs = util::resolve_abs_path(&path);
+                let abs = match util::resolve_abs_path(&path) {
+                    Ok(abs) => abs,
+                    Err(error) => {
+                        self.notify(error, ToastKind::Error);
+                        return;
+                    }
+                };
                 self.exe = Some(abs.clone());
                 self.exe_version = Some(version.clone());
                 self.backend_error = None;
@@ -1611,15 +1749,29 @@ impl App {
                 self.status = format!("Engine {version} ready");
                 self.notify(format!("Engine {version} located"), ToastKind::Success);
                 self.push_log(format!("· engine set to {}", abs.display()));
-                for media in &mut self.media {
-                    if media.meta.is_none() && media.probe_error.is_some() {
-                        media.probe_error = None;
-                        engine::probe_async(
-                            abs.clone(),
-                            media.id,
-                            media.path.clone(),
-                            self.probe_tx.clone(),
-                        );
+                let retry_ids: Vec<(u64, PathBuf)> = self
+                    .media
+                    .iter_mut()
+                    .filter(|m| m.meta.is_none() && m.probe_error.is_some())
+                    .map(|m| {
+                        m.probe_error = None;
+                        (m.id, m.path.clone())
+                    })
+                    .collect();
+                for (id, path) in retry_ids {
+                    let cancel = Arc::new(AtomicBool::new(false));
+                    if let Some(old) = self.probe_cancels.insert(id, Arc::clone(&cancel)) {
+                        old.store(true, Ordering::Relaxed);
+                    }
+                    let handle = engine::probe_async(
+                        abs.clone(),
+                        id,
+                        path,
+                        cancel,
+                        self.probe_tx.clone(),
+                    );
+                    if let Some(old) = self.probe_threads.insert(id, handle) {
+                        util::join_thread_bounded(Some(old), Duration::from_millis(250));
                     }
                 }
             }
@@ -1923,6 +2075,14 @@ impl App {
         while let Ok(msg) = self.video_engine.frame_rx.try_recv() {
             match msg {
                 VideoMsg::Frame(frame) => {
+                    if !valid_rgba_layout(
+                        frame.width,
+                        frame.height,
+                        frame.rgba.len(),
+                        MAX_PREVIEW_DIMENSION,
+                    ) {
+                        continue;
+                    }
                     let image = Arc::new(egui::ColorImage::from_rgba_unmultiplied(
                         [frame.width, frame.height],
                         &frame.rgba,
@@ -1958,6 +2118,10 @@ impl App {
                     }
                 }
                 VideoMsg::Unavailable { media_id, reason } => {
+                    let reason: String = util::sanitize_display_text(&reason)
+                        .chars()
+                        .take(MAX_PREVIEW_ERROR_CHARS)
+                        .collect();
                     self.preview_errors.insert(media_id, reason);
                     got_update = true;
                 }
@@ -1973,7 +2137,19 @@ impl App {
                     height,
                     rgba,
                 } => {
-                    if self.media.iter().any(|m| m.id == media_id) {
+                    let valid = valid_rgba_layout(
+                        width,
+                        height,
+                        rgba.len(),
+                        MAX_THUMB_DIMENSION,
+                    );
+                    let media_exists = self.media.iter().any(|m| m.id == media_id);
+                    let has_room = self
+                        .filmstrips
+                        .get(&media_id)
+                        .map(|list| list.len() < MAX_FILMSTRIP_THUMBS_PER_MEDIA)
+                        .unwrap_or(true);
+                    if valid && media_exists && has_room && time_secs.is_finite() {
                         let image =
                             egui::ColorImage::from_rgba_unmultiplied([width, height], &rgba);
                         let texture = ctx.load_texture(
@@ -1988,6 +2164,7 @@ impl App {
                                 .partial_cmp(&b.time_secs)
                                 .unwrap_or(std::cmp::Ordering::Equal)
                         });
+                        self.trim_filmstrips(media_id);
                         got_update = true;
                     }
                 }
@@ -1999,6 +2176,24 @@ impl App {
 
         if got_update {
             ctx.request_repaint();
+        }
+    }
+
+    /// Keep total filmstrip GPU textures bounded by evicting whole strips for
+    /// inactive media (which also clears their requested marker so they can be
+    /// regenerated if the user returns to them). The active strip is small
+    /// enough (<= MAX_FILMSTRIP_THUMBS_PER_MEDIA) to always fit under the cap.
+    fn trim_filmstrips(&mut self, keep_media: u64) {
+        let counts: Vec<(u64, usize)> = self
+            .filmstrips
+            .iter()
+            .map(|(id, list)| (*id, list.len()))
+            .collect();
+        for id in
+            filmstrip_eviction_ids(&counts, keep_media, MAX_FILMSTRIP_TEXTURES_TOTAL)
+        {
+            self.filmstrips.remove(&id);
+            self.filmstrip_requested.remove(&id);
         }
     }
 
@@ -2159,13 +2354,57 @@ fn default_output(media: &MediaItem, export: &ExportSettings, batch_dir: Option<
     ))
 }
 
+fn valid_rgba_layout(
+    width: usize,
+    height: usize,
+    byte_len: usize,
+    max_dimension: usize,
+) -> bool {
+    width > 0
+        && height > 0
+        && width <= max_dimension
+        && height <= max_dimension
+        && width
+            .checked_mul(height)
+            .and_then(|pixels| pixels.checked_mul(4))
+            == Some(byte_len)
+}
+
+/// Choose whole filmstrips to evict (oldest media ids first, never the active
+/// strip) until the total thumbnail count fits under the GPU texture budget.
+fn filmstrip_eviction_ids(counts: &[(u64, usize)], keep_media: u64, cap: usize) -> Vec<u64> {
+    let total = counts
+        .iter()
+        .fold(0usize, |acc, (_, len)| acc.saturating_add(*len));
+    if total <= cap {
+        return Vec::new();
+    }
+    let mut order: Vec<(u64, usize)> = counts
+        .iter()
+        .copied()
+        .filter(|(id, _)| *id != keep_media)
+        .collect();
+    order.sort_unstable_by_key(|(id, _)| *id);
+    let mut total = total;
+    let mut evicted = Vec::new();
+    for (id, len) in order {
+        if total <= cap {
+            break;
+        }
+        total = total.saturating_sub(len);
+        evicted.push(id);
+    }
+    evicted
+}
+
 pub fn resolve_batch_output(
     media: &MediaItem,
     export: &ExportSettings,
     batch_dir: Option<&Path>,
     reserved: &[PathBuf],
-) -> PathBuf {
+) -> Result<PathBuf, String> {
     let candidate = default_output(media, export, batch_dir);
+    let abs_candidate = util::resolve_abs_path(&candidate)?;
     let mut local_reserved = reserved.to_vec();
     if !local_reserved
         .iter()
@@ -2173,7 +2412,7 @@ pub fn resolve_batch_output(
     {
         local_reserved.push(media.path.clone());
     }
-    util::unique_output_path(&candidate, &local_reserved)
+    util::unique_output_path(&abs_candidate, &local_reserved)
 }
 
 pub fn compute_preview_step(

@@ -32,7 +32,7 @@ pub(super) fn queue_section(app: &mut App, ui: &mut Ui, actions: &mut Vec<Action
     let dir_label = app
         .batch_output_dir
         .as_ref()
-        .map(|d| util::truncate_middle(&d.display().to_string(), 26))
+        .map(|d| util::truncate_middle(&util::sanitize_path_text(d), 26))
         .unwrap_or_else(|| "Folder: Next to each clip".to_owned());
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 6.0;
@@ -67,10 +67,12 @@ pub(super) fn queue_section(app: &mut App, ui: &mut Ui, actions: &mut Vec<Action
         .map(|item| {
             (
                 item.id,
-                item.label.clone(),
+                util::sanitize_display_text(&item.label),
                 item.output.clone(),
                 item.status,
-                item.error.clone(),
+                item.error
+                    .as_deref()
+                    .map(util::sanitize_display_text),
             )
         })
         .collect();
@@ -100,7 +102,7 @@ pub(super) fn queue_section(app: &mut App, ui: &mut Ui, actions: &mut Vec<Action
         let sub = error.clone().unwrap_or_else(|| {
             output
                 .file_name()
-                .map(|name| name.to_string_lossy().into_owned())
+                .map(|name| util::sanitize_display_text(&name.to_string_lossy()))
                 .unwrap_or_default()
         });
         ui.painter().text(

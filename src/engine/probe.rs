@@ -1,6 +1,6 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::mpsc::Sender;
+use std::sync::mpsc::SyncSender;
 use std::time::Duration;
 
 use serde_json::Value;
@@ -9,27 +9,43 @@ use crate::engine::{readable_error, run_bounded};
 use crate::model::MediaMeta;
 use crate::util;
 
+/// Auto-Editor's info JSON is a few KiB even for complex containers. Reject
+/// anything far larger instead of parsing attacker/engine-controlled blobs.
+const MAX_INFO_JSON_BYTES: usize = 1024 * 1024;
+const MAX_INFO_FIELD_CHARS: usize = 96;
+const MAX_RATE_TEXT_CHARS: usize = 64;
+
 #[derive(Debug)]
 pub enum ProbeMsg {
     Done { id: u64, meta: MediaMeta },
     Failed { id: u64, error: String },
 }
 
-pub fn probe_async(exe: PathBuf, id: u64, path: PathBuf, tx: Sender<ProbeMsg>) {
+pub fn probe_async(
+    exe: PathBuf,
+    id: u64,
+    path: PathBuf,
+    cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    tx: SyncSender<ProbeMsg>,
+) -> std::thread::JoinHandle<()> {
     std::thread::spawn(move || {
-        let message = match probe(&exe, &path) {
+        let message = match probe(&exe, &path, &cancel) {
             Ok(meta) => ProbeMsg::Done { id, meta },
             Err(error) => ProbeMsg::Failed { id, error },
         };
         let _ = tx.send(message);
-    });
+    })
 }
 
-fn probe(exe: &Path, path: &Path) -> Result<MediaMeta, String> {
-    let abs_path = util::resolve_abs_path(path);
+fn probe(
+    exe: &Path,
+    path: &Path,
+    cancel: &std::sync::Arc<std::sync::atomic::AtomicBool>,
+) -> Result<MediaMeta, String> {
+    let abs_path = util::resolve_abs_path(path)?;
     let mut cmd = Command::new(exe);
     cmd.arg("info").arg(&abs_path).arg("--json");
-    let output = run_bounded(&mut cmd, Duration::from_secs(45), None)
+    let output = run_bounded(&mut cmd, Duration::from_secs(45), Some(cancel))
         .map_err(|e| format!("Could not run the media probe: {e}"))?;
 
     if !output.success {
@@ -43,6 +59,9 @@ fn probe(exe: &Path, path: &Path) -> Result<MediaMeta, String> {
 }
 
 pub fn parse_info(text: &str) -> Result<MediaMeta, String> {
+    if text.len() > MAX_INFO_JSON_BYTES {
+        return Err("The info command returned an unexpectedly large document.".to_owned());
+    }
     let root: Value = serde_json::from_str(text).map_err(|e| format!("Invalid info JSON: {e}"))?;
     let object = root
         .as_object()
@@ -125,7 +144,12 @@ pub fn parse_info(text: &str) -> Result<MediaMeta, String> {
 fn clean_field(value: Option<&Value>) -> String {
     value
         .and_then(Value::as_str)
-        .map(util::sanitize_display_text)
+        .map(|text| {
+            util::sanitize_display_text(text)
+                .chars()
+                .take(MAX_INFO_FIELD_CHARS)
+                .collect()
+        })
         .unwrap_or_default()
 }
 
@@ -138,6 +162,9 @@ pub fn parse_rate(value: &Value) -> f64 {
         };
     }
     if let Some(text) = value.as_str() {
+        if text.len() > MAX_RATE_TEXT_CHARS {
+            return 0.0;
+        }
         if let Some((a, b)) = text.split_once('/') {
             if let (Ok(a), Ok(b)) = (a.trim().parse::<f64>(), b.trim().parse::<f64>()) {
                 if a.is_finite() && b.is_finite() && b > 0.0 {
