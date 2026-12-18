@@ -517,6 +517,14 @@ impl App {
             self.active_media = Some(existing.id);
             self.playhead = 0.0;
             self.playing = false;
+            self.shuttle_rate = 1.0;
+            self.in_point = None;
+            self.out_point = None;
+            self.timeline_zoom = 1.0;
+            self.timeline_scroll = 0.0;
+            if !self.output_custom {
+                self.refresh_default_output();
+            }
             return;
         }
 
@@ -701,9 +709,11 @@ impl App {
 
     fn reveal_output(&mut self) {
         let Some(path) = self
-            .export
-            .output
+            .last_output
             .clone()
+            .filter(|p| p.exists())
+            .or_else(|| self.export.output.clone().filter(|p| p.exists()))
+            .or_else(|| self.export.output.clone())
             .or_else(|| self.last_output.clone())
         else {
             return;
@@ -777,13 +787,27 @@ impl App {
             dialog = dialog.set_directory(dir);
         }
         if let Some(folder) = dialog.pick_folder() {
-            self.last_dir = Some(folder.clone());
-            self.batch_output_dir = Some(folder.clone());
+            let canonical = match util::canonicalize_existing_dir(&folder) {
+                Ok(dir) if !util::is_network_or_device_path(&dir) => dir,
+                Ok(_) => {
+                    self.notify(
+                        "Network or device paths cannot be used as the batch output folder.",
+                        ToastKind::Error,
+                    );
+                    return;
+                }
+                Err(err) => {
+                    self.notify(format!("Could not use that folder: {err}"), ToastKind::Error);
+                    return;
+                }
+            };
+            self.last_dir = Some(canonical.clone());
+            self.batch_output_dir = Some(canonical.clone());
             if !self.output_custom {
                 self.refresh_default_output();
             }
             self.notify(
-                format!("Batch output folder: {}", folder.display()),
+                format!("Batch output folder: {}", util::sanitize_path_text(&canonical)),
                 ToastKind::Info,
             );
         }
@@ -1300,7 +1324,7 @@ impl App {
     }
 
     fn save_custom_preset(&mut self, raw_name: String) {
-        let cleaned = crate::model::settings::sanitize_cli_fragment(&raw_name, 40);
+        let cleaned = crate::model::settings::sanitize_cli_fragment(&raw_name, 36);
         let name = if cleaned.is_empty() {
             format!("Preset {}", self.custom_presets.len() + 1)
         } else {
@@ -2450,7 +2474,11 @@ pub fn compute_preview_step(
             let next = playhead + dt * eff_rate;
             if next >= seg.end - eps {
                 if let Some(next_seg) = media.segments.get(idx + 1) {
-                    return (next_seg.start.clamp(0.0, duration), true, eff_rate);
+                    return (
+                        next_seg.start.clamp(0.0, duration),
+                        true,
+                        rate * segment_speed_factor(next_seg.kind),
+                    );
                 }
                 return (seg.end.min(duration), false, eff_rate);
             }
@@ -2481,10 +2509,11 @@ pub fn compute_preview_step(
             let next = playhead + dt * eff_rate;
             if next <= seg.start + eps {
                 if idx > 0 {
+                    let prev_seg = &media.segments[idx - 1];
                     return (
-                        media.segments[idx - 1].end.clamp(0.0, duration),
+                        prev_seg.end.clamp(0.0, duration),
                         true,
-                        eff_rate,
+                        rate * segment_speed_factor(prev_seg.kind),
                     );
                 }
                 return (seg.start.max(0.0), false, eff_rate);
@@ -2520,13 +2549,56 @@ fn segment_speed_factor(kind: SegmentKind) -> f64 {
 }
 
 fn quote_cli_arg(arg: &str) -> String {
-    if arg.is_empty()
-        || arg
-            .chars()
-            .any(|c| c.is_whitespace() || matches!(c, '"' | '\'' | '&' | '|' | ';' | '(' | ')'))
-    {
-        format!("\"{}\"", arg.replace('"', "\\\""))
-    } else {
-        arg.to_owned()
+    let needs_quote = arg.is_empty()
+        || arg.chars().any(|c| {
+            c.is_whitespace()
+                || matches!(
+                    c,
+                    '"' | '\''
+                        | '&'
+                        | '|'
+                        | ';'
+                        | '('
+                        | ')'
+                        | '$'
+                        | '`'
+                        | '%'
+                        | '!'
+                        | '^'
+                        | '<'
+                        | '>'
+                        | '*'
+                        | '?'
+                )
+        });
+    if !needs_quote {
+        return arg.to_owned();
     }
+    let mut out = String::with_capacity(arg.len() + 2);
+    out.push('"');
+    let mut backslashes = 0usize;
+    for c in arg.chars() {
+        match c {
+            '\\' => backslashes += 1,
+            '"' => {
+                for _ in 0..(backslashes * 2 + 1) {
+                    out.push('\\');
+                }
+                out.push('"');
+                backslashes = 0;
+            }
+            _ => {
+                for _ in 0..backslashes {
+                    out.push('\\');
+                }
+                backslashes = 0;
+                out.push(c);
+            }
+        }
+    }
+    for _ in 0..(backslashes * 2) {
+        out.push('\\');
+    }
+    out.push('"');
+    out
 }

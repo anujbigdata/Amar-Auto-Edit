@@ -408,10 +408,10 @@ impl EditSettings {
         self.subtitle_pattern = sanitize_cli_fragment(&self.subtitle_pattern, 64);
         self.custom_expr = sanitize_cli_fragment(&self.custom_expr, 160);
         self.transition.sanitize();
-        self.cut_outs.truncate(32);
-        self.add_ins.truncate(32);
-        self.speed_ranges.truncate(32);
-        self.markers.truncate(64);
+        self.cut_outs.truncate(64);
+        self.add_ins.truncate(64);
+        self.speed_ranges.truncate(64);
+        self.markers.truncate(128);
         for span in self.cut_outs.iter_mut().chain(self.add_ins.iter_mut()) {
             span.start = sanitize_time_token(&span.start);
             span.end = sanitize_time_token(&span.end);
@@ -447,7 +447,10 @@ impl EditSettings {
                 self.motion_threshold
             ),
             DetectionMethod::Subtitle => {
-                let pat = sanitize_cli_fragment(&self.subtitle_pattern, 64);
+                let pat: String = sanitize_cli_fragment(&self.subtitle_pattern, 64)
+                    .chars()
+                    .filter(|c| !matches!(c, ',' | '(' | ')') && !c.is_whitespace())
+                    .collect();
                 if pat.is_empty() {
                     "subtitle:pattern=.*".to_owned()
                 } else {
@@ -458,7 +461,7 @@ impl EditSettings {
             DetectionMethod::None => "none".to_owned(),
             DetectionMethod::Custom => {
                 let expr = sanitize_cli_fragment(&self.custom_expr, 160);
-                if expr.is_empty() {
+                if expr.is_empty() || expr.starts_with('-') {
                     "audio:threshold=4%".to_owned()
                 } else {
                     expr
@@ -1686,16 +1689,23 @@ pub fn sanitize_time_token(raw: &str) -> String {
 }
 
 pub fn sanitize_bitrate_token(raw: &str, default: &str) -> String {
-    let cleaned: String = raw
-        .trim()
-        .chars()
-        .filter(|c| c.is_ascii_digit() || matches!(c, 'k' | 'K' | 'm' | 'M'))
-        .take(10)
-        .collect();
-    if cleaned.is_empty() || !cleaned.chars().any(|c| c.is_ascii_digit()) {
-        default.to_owned()
-    } else {
-        cleaned
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 10 {
+        return default.to_owned();
+    }
+    let (digits, suffix) = match trimmed.chars().last() {
+        Some(c @ ('k' | 'K' | 'm' | 'M')) => (&trimmed[..trimmed.len() - 1], Some(c)),
+        _ => (trimmed, None),
+    };
+    if digits.is_empty()
+        || !digits.chars().all(|c| c.is_ascii_digit())
+        || !digits.chars().any(|c| c != '0')
+    {
+        return default.to_owned();
+    }
+    match suffix {
+        Some(c) => format!("{digits}{c}"),
+        None => digits.to_owned(),
     }
 }
 

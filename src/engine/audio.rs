@@ -99,16 +99,32 @@ impl AudioEngine {
         muted: bool,
         speed: f64,
     ) {
+        let safe_playhead = if playhead.is_finite() {
+            playhead.max(0.0)
+        } else {
+            0.0
+        };
+        let safe_volume = if volume.is_finite() {
+            volume.clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
+        let safe_speed = if speed.is_finite() {
+            speed.clamp(0.25, 4.0)
+        } else {
+            1.0
+        };
+        let jump_threshold = (0.18 * safe_speed).max(0.18);
         let media_id = source.as_ref().map(|(id, _)| *id);
         let path = source.map(|(_, p)| p);
         let jumped = self.last_media != media_id
             || (!self.last_playing && playing)
-            || (playing && (playhead - self.last_sent_time).abs() > 0.18);
+            || (playing && (safe_playhead - self.last_sent_time).abs() > jump_threshold);
 
         self.last_media = media_id;
         self.last_playing = playing;
         if playing || jumped {
-            self.last_sent_time = playhead;
+            self.last_sent_time = safe_playhead;
         }
         if playing && media_id.is_some() {
             self.ensure_started();
@@ -119,14 +135,14 @@ impl AudioEngine {
             if jumped {
                 self.seek_seq = self.seek_seq.wrapping_add(1);
                 guard.seek_seq = self.seek_seq;
-                guard.target_time = playhead.max(0.0);
+                guard.target_time = safe_playhead;
             }
             guard.playing = playing && media_id.is_some();
             guard.media_id = media_id.unwrap_or(0);
             guard.path = path;
-            guard.volume = volume.clamp(0.0, 1.0);
+            guard.volume = safe_volume;
             guard.muted = muted;
-            guard.speed = speed.clamp(0.25, 4.0);
+            guard.speed = safe_speed;
             cvar.notify_one();
         }
     }
@@ -162,11 +178,7 @@ fn audio_worker_loop(shared: Arc<(Mutex<AudioCommand>, Condvar)>) {
         Err(_) => return,
     };
 
-    let mut sink = match imp::WasapiSink::open() {
-        Ok(s) => s,
-        Err(_) => return,
-    };
-
+    let mut sink: Option<imp::WasapiSink> = imp::WasapiSink::open().ok();
     let mut reader: Option<(u64, PathBuf, imp::AudioReader)> = None;
     let mut active_seek_seq = 0u64;
     let mut pcm_carry: Vec<f32> = Vec::new();
@@ -180,7 +192,9 @@ fn audio_worker_loop(shared: Arc<(Mutex<AudioCommand>, Condvar)>) {
                 return;
             };
             while !guard.playing && !guard.shutdown {
-                sink.stop_and_reset();
+                if let Some(s) = sink.as_mut() {
+                    s.stop_and_reset();
+                }
                 guard = match cvar.wait(guard) {
                     Ok(g) => g,
                     Err(_) => return,
@@ -195,6 +209,22 @@ fn audio_worker_loop(shared: Arc<(Mutex<AudioCommand>, Condvar)>) {
         if cmd.shutdown {
             return;
         }
+
+        if sink.is_none() {
+            match imp::WasapiSink::open() {
+                Ok(s) => {
+                    sink = Some(s);
+                    reader = None;
+                }
+                Err(_) => {
+                    thread::sleep(std::time::Duration::from_millis(250));
+                    continue;
+                }
+            }
+        }
+        let Some(sink) = sink.as_mut() else {
+            continue;
+        };
 
         let Some(path) = cmd.path.as_ref() else {
             thread::sleep(std::time::Duration::from_millis(15));
@@ -251,6 +281,7 @@ fn audio_worker_loop(shared: Arc<(Mutex<AudioCommand>, Condvar)>) {
             .saturating_add(2)
             .min(MAX_AUDIO_CARRY_SAMPLES / channels);
         let mut read_failed = false;
+        let mut hit_eof = false;
         let mut chunks_read = 0usize;
         while (pcm_carry.len().saturating_sub(carry_offset)) / channels < needed_src_frames
             && chunks_read < 4
@@ -275,7 +306,10 @@ fn audio_worker_loop(shared: Arc<(Mutex<AudioCommand>, Condvar)>) {
                         break;
                     }
                 }
-                Ok(None) => break,
+                Ok(None) => {
+                    hit_eof = true;
+                    break;
+                }
                 Err(_) => {
                     read_failed = true;
                     break;
@@ -300,7 +334,14 @@ fn audio_worker_loop(shared: Arc<(Mutex<AudioCommand>, Condvar)>) {
         };
 
         if writable == 0 {
-            thread::sleep(std::time::Duration::from_millis(8));
+            if hit_eof {
+                pcm_carry.clear();
+                carry_offset = 0;
+                resample_pos = 0.0;
+                thread::sleep(std::time::Duration::from_millis(12));
+            } else {
+                thread::sleep(std::time::Duration::from_millis(8));
+            }
             continue;
         }
 

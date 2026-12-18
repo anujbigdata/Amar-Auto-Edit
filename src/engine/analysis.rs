@@ -23,6 +23,7 @@ const MAX_V3_CLIPS: usize = 50_000;
 const MAX_V3_EFFECTS_PER_CLIP: usize = 32;
 const MAX_SEGMENTS: usize = 20_000;
 const MAX_LEVELS: usize = 4096;
+const MAX_RAW_LEVELS: usize = 2_000_000;
 const MAX_LEVEL_TOKEN_LEN: usize = 24;
 
 #[derive(Debug)]
@@ -309,7 +310,7 @@ fn run_levels(exe: &Path, path: &Path, cancel: &Arc<AtomicBool>) -> Result<Vec<f
 }
 
 pub(crate) fn parse_levels_text(text: &str) -> Vec<f32> {
-    let mut levels = Vec::new();
+    let mut raw = Vec::new();
     'lines: for line in text.lines() {
         let line = line.trim();
         if line.is_empty() || line.starts_with('@') {
@@ -328,14 +329,25 @@ pub(crate) fn parse_levels_text(text: &str) -> Vec<f32> {
                 } else {
                     value.abs().clamp(0.0, 1.0)
                 };
-                levels.push(normalized);
-                if levels.len() >= MAX_LEVELS {
+                raw.push(normalized);
+                if raw.len() >= MAX_RAW_LEVELS {
                     break 'lines;
                 }
             }
         }
     }
-    levels
+    if raw.len() <= MAX_LEVELS {
+        return raw;
+    }
+    let len = raw.len();
+    let mut downsampled = Vec::with_capacity(MAX_LEVELS);
+    for i in 0..MAX_LEVELS {
+        let start = i * len / MAX_LEVELS;
+        let end = ((i + 1) * len / MAX_LEVELS).max(start + 1).min(len);
+        let peak = raw[start..end].iter().copied().fold(0.0f32, f32::max);
+        downsampled.push(peak);
+    }
+    downsampled
 }
 
 /// Read a UTF-8 file with a hard byte ceiling, checking metadata first and

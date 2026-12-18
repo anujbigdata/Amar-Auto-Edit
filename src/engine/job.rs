@@ -774,7 +774,7 @@ pub fn parse_line(line: &str) -> JobEvent {
             }
         }
     }
-    JobEvent::Line(line.to_owned())
+    JobEvent::Line(util::sanitize_terminal_text(line))
 }
 
 fn bounded_line(line: &str) -> &str {

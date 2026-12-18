@@ -705,6 +705,52 @@ pub fn reveal_in_explorer(path: &Path) -> Result<(), String> {
     }
 }
 
+fn is_dangerous_shell_extension(path: &Path) -> bool {
+    let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
+        return false;
+    };
+    matches!(
+        ext.to_ascii_lowercase().as_str(),
+        "exe"
+            | "bat"
+            | "cmd"
+            | "com"
+            | "pif"
+            | "scr"
+            | "msi"
+            | "msp"
+            | "msu"
+            | "ps1"
+            | "psm1"
+            | "psd1"
+            | "vbs"
+            | "vbe"
+            | "js"
+            | "jse"
+            | "wsf"
+            | "wsh"
+            | "hta"
+            | "lnk"
+            | "url"
+            | "scf"
+            | "inf"
+            | "reg"
+            | "cpl"
+            | "msc"
+            | "jar"
+            | "dll"
+            | "ocx"
+            | "sys"
+            | "drv"
+            | "appref-ms"
+            | "diagcab"
+            | "iso"
+            | "img"
+            | "vhd"
+            | "vhdx"
+    )
+}
+
 /// Open an existing exported local file or directory with the Windows Shell
 /// "open" handler without going through a shell command line.
 pub fn open_file(path: &Path) -> Result<(), String> {
@@ -713,7 +759,10 @@ pub fn open_file(path: &Path) -> Result<(), String> {
     if is_network_or_device_path(&abs) {
         return Err("Network or device paths are not opened automatically.".to_owned());
     }
-    let _ = validate_shell_target(&abs, false)?;
+    let meta = validate_shell_target(&abs, false)?;
+    if meta.is_file() && is_dangerous_shell_extension(&abs) {
+        return Err("Refusing to launch executable or script files automatically.".to_owned());
+    }
 
     #[cfg(windows)]
     {
@@ -789,8 +838,9 @@ pub fn format_duration_precise(secs: f64) -> String {
     if !secs.is_finite() || secs < 0.0 {
         return "—".to_owned();
     }
-    let m = (secs / 60.0).floor() as u64;
-    let rem = secs - (m as f64 * 60.0);
+    let total_cs = (secs * 100.0).round() as u64;
+    let m = total_cs / 6000;
+    let rem = (total_cs % 6000) as f64 / 100.0;
     if m > 0 {
         format!("{m}:{rem:05.2}")
     } else {

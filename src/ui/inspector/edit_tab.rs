@@ -399,26 +399,26 @@ fn ranges_and_markers_section(app: &mut App, ui: &mut Ui) {
 
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing = vec2(5.0, 5.0);
-            if widgets::chip(ui, &p, "+ Cut-Out", false, true).clicked() {
+            if widgets::chip(ui, &p, "+ Cut-Out", false, app.edit.cut_outs.len() < 64).clicked() {
                 app.edit.cut_outs.push(TimeSpan {
                     start: ph_str.clone(),
                     end: end_str.clone(),
                 });
             }
-            if widgets::chip(ui, &p, "+ Keep (Add-In)", false, true).clicked() {
+            if widgets::chip(ui, &p, "+ Keep (Add-In)", false, app.edit.add_ins.len() < 64).clicked() {
                 app.edit.add_ins.push(TimeSpan {
                     start: ph_str.clone(),
                     end: end_str.clone(),
                 });
             }
-            if widgets::chip(ui, &p, "+ Speed", false, true).clicked() {
+            if widgets::chip(ui, &p, "+ Speed", false, app.edit.speed_ranges.len() < 64).clicked() {
                 app.edit.speed_ranges.push(SpeedRange {
                     speed: 2.0,
                     start: ph_str.clone(),
                     end: end_str.clone(),
                 });
             }
-            if widgets::chip(ui, &p, "+ Marker", false, true).clicked() {
+            if widgets::chip(ui, &p, "+ Marker", false, app.edit.markers.len() < 128).clicked() {
                 let n = app.edit.markers.len() + 1;
                 app.edit.markers.push(TimelineMarker {
                     time: ph_str.clone(),

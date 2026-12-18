@@ -619,23 +619,23 @@ mod imp {
         ) -> Result<Option<RawFrame>, String> {
             let target_ns = time_to_100ns(time_secs);
 
-            // Keep decoding sequentially during forward playback or tiny scrubs
-            // instead of resetting the H.264 decoder back to a keyframe.
-            let can_step_forward = match self.last_ts_100ns {
-                Some(last) => {
-                    target_ns >= last.saturating_sub(600_000)
-                        && target_ns.saturating_sub(last) <= 2_500_000
+            // Skip redundant work if the requested timestamp is essentially the
+            // frame we already decoded (within 4 ms).
+            if let Some(last) = self.last_ts_100ns {
+                if (target_ns - last).abs() <= 40_000 {
+                    return Ok(None);
                 }
+            }
+
+            // Keep decoding sequentially during forward playback or tiny forward scrubs
+            // instead of resetting the H.264 decoder back to a keyframe. Any backward
+            // step (including single-frame Left Arrow) must seek.
+            let can_step_forward = match self.last_ts_100ns {
+                Some(last) => target_ns > last && target_ns.saturating_sub(last) <= 2_500_000,
                 None => false,
             };
 
-            if can_step_forward {
-                if let Some(last) = self.last_ts_100ns {
-                    if target_ns <= last.saturating_add(150_000) {
-                        return Ok(None);
-                    }
-                }
-            } else {
+            if !can_step_forward {
                 let pos = PROPVARIANT::from(target_ns);
                 unsafe {
                     self.reader

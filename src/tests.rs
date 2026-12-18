@@ -1344,3 +1344,96 @@ fn job_cancel_without_partial_reports_clean() {
     assert_eq!(dir_entry_names(dir.path()), vec!["sleep.vbs".to_owned()]);
     assert!(!output.exists());
 }
+
+#[test]
+fn open_file_blocks_executable_and_script_extensions() {
+    let dir = TempDirGuard::create("open-exec").expect("temp dir");
+    for name in ["payload.exe", "run.bat", "script.ps1", "shortcut.lnk", "drop.vbs"] {
+        let path = dir.path().join(name);
+        std::fs::write(&path, b"stub").expect("write stub");
+        let err = util::open_file(&path).expect_err("executable extension must be blocked");
+        assert!(
+            err.contains("executable") || err.contains("script"),
+            "unexpected error for {name}: {err}"
+        );
+    }
+}
+
+#[test]
+fn format_duration_precise_rolls_over_at_minute_boundary() {
+    assert_eq!(util::format_duration_precise(59.999), "1:00.00");
+    assert_eq!(util::format_duration_precise(119.999), "2:00.00");
+    assert_eq!(util::format_duration_precise(12.34), "12.34s");
+}
+
+#[test]
+fn parse_rate_rejects_negative_and_overflow_ratios() {
+    assert_eq!(parse_rate(&serde_json::Value::String("-30/1".to_owned())), 0.0);
+    assert_eq!(parse_rate(&serde_json::Value::String("0/1".to_owned())), 0.0);
+    assert_eq!(
+        parse_rate(&serde_json::Value::String("1e308/1e-10".to_owned())),
+        0.0
+    );
+}
+
+#[test]
+fn parse_levels_text_downsamples_long_audio_instead_of_truncating() {
+    let mut text = String::new();
+    for _ in 0..8000 {
+        text.push_str("0.1 ");
+    }
+    for _ in 0..192 {
+        text.push_str("0.9 ");
+    }
+    let levels = parse_levels_text(&text);
+    assert_eq!(levels.len(), 4096);
+    assert!(
+        *levels.last().unwrap() > 0.85,
+        "end-of-file peak must be preserved after downsampling"
+    );
+}
+
+#[test]
+fn edit_expr_and_bitrate_sanitize_against_injection_and_malformed_tokens() {
+    let sub = EditSettings {
+        method: DetectionMethod::Subtitle,
+        subtitle_pattern: "hello,stream=all (evil)".to_owned(),
+        ..Default::default()
+    };
+    let expr = sub.edit_expr();
+    assert!(!expr.contains(','));
+    assert!(!expr.contains(' '));
+    assert!(!expr.contains('('));
+
+    let custom = EditSettings {
+        method: DetectionMethod::Custom,
+        custom_expr: "--output evil.mp4".to_owned(),
+        ..Default::default()
+    };
+    assert_eq!(custom.edit_expr(), "audio:threshold=4%");
+
+    assert_eq!(
+        crate::model::settings::sanitize_bitrate_token("13M", "10M"),
+        "13M"
+    );
+    assert_eq!(
+        crate::model::settings::sanitize_bitrate_token("M13", "10M"),
+        "10M"
+    );
+    assert_eq!(
+        crate::model::settings::sanitize_bitrate_token("13MM", "10M"),
+        "10M"
+    );
+    assert_eq!(
+        crate::model::settings::sanitize_bitrate_token("0", "10M"),
+        "10M"
+    );
+}
+
+#[test]
+fn parse_line_sanitizes_plain_lines_directly() {
+    match parse_line("plain\u{1b}[31m\u{202E}line") {
+        JobEvent::Line(text) => assert_eq!(text, "plainline"),
+        other => panic!("unexpected event: {other:?}"),
+    }
+}

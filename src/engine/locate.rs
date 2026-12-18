@@ -69,8 +69,16 @@ pub fn validate_exe(path: &Path) -> Result<String, String> {
 
 pub(crate) fn verify_engine(path: &Path, require_pinned_hash: bool) -> Result<String, String> {
     let abs = util::resolve_abs_path(path)?;
-    if !abs.is_file() {
-        return Err(format!("Engine file does not exist: {}", abs.display()));
+    if util::is_network_or_device_path(&abs) {
+        return Err("Refusing to run an engine from a network or device path.".to_owned());
+    }
+    let meta = std::fs::symlink_metadata(&abs)
+        .map_err(|_| format!("Engine file does not exist: {}", abs.display()))?;
+    if !meta.is_file() || meta.file_type().is_symlink() || util::is_reparse_metadata(&meta) {
+        return Err(format!(
+            "Engine must be a regular local file (not a link or reparse point): {}",
+            abs.display()
+        ));
     }
 
     #[cfg(windows)]

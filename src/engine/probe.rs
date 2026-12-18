@@ -167,8 +167,11 @@ pub fn parse_rate(value: &Value) -> f64 {
         }
         if let Some((a, b)) = text.split_once('/') {
             if let (Ok(a), Ok(b)) = (a.trim().parse::<f64>(), b.trim().parse::<f64>()) {
-                if a.is_finite() && b.is_finite() && b > 0.0 {
-                    return a / b;
+                if a.is_finite() && b.is_finite() && a > 0.0 && b > 0.0 {
+                    let rate = a / b;
+                    if rate.is_finite() && rate > 0.0 {
+                        return rate;
+                    }
                 }
             }
         }
